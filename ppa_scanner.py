@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import time
 import math
@@ -13,23 +15,26 @@ import yfinance as yf
 from SmartApi import SmartConnect
 
 # ============================================================================
-# 1. SCANNER & AUDIT GRADE CONFIGURATION
+# 1. SCANNER & PPA v4.9.1 [RANGE GUARD] CONFIGURATION
 # ============================================================================
 IST = ZoneInfo("Asia/Kolkata")
 
-# Week-1 default: "C" sends all grades (A+, A, B, C) so you can audit live hits.
-# Change to "B" to mute C-grade alerts, or "A" to receive only A / A+ setups.
-MIN_GRADE = "C"
+# Playbook filter: RETEST-only, clean R:R (>= 1.5), cutoff 13:30 IST
+ALLOWED_SIGNALS = {"RETEST"}
+MIN_GRADE = "B"             # "B" allows A+, A, B RETEST setups; set "A" for A/A+ only
+ALERT_DIR = False
+ALERT_NEXT_STOP = False
+ALERT_TIGHT_RR = False      # Enforce >= 1:1.5 CLEAN (or OPEN SKY) matching v4.9.1 backtest
 
-# Optional signal toggles
-ALERT_DIR = False           # DIR is lowest-priority confirmation; keep False for cleaner alerts
-ALERT_NEXT_STOP = True      # Alert when an active 75m/30m zone breaks on close
-ALERT_TIGHT_RR = True       # Keep True when auditing Week 1; Audit Grade will flag TIGHT R:R
-USE_YF_FALLBACK = True      # Automatically fall back to Yahoo Finance if SmartAPI rate-limits
-MAX_BAR_AGE_SEC = 660       # 11m tolerance for GitHub Actions cron queue delays + runner spin-up
-HISTORY_DAYS = 12           # ~8-9 trading days: covers 75m 14-bar SMA (~3 days) + 5-day ADR
+# Feed reliability & GitHub Actions cron tolerance
+USE_YF_FALLBACK = True      # Fall back to Yahoo Finance (^NSEI / ^BSESN) if SmartAPI rate-limits
+MAX_BAR_AGE_SEC = 660       # 11m tolerance for GitHub Actions cron queue delays
+HISTORY_DAYS = 12           # ~8-9 trading days: covers 75m 14-bar SMA + 5-day ADR
 
-# Exact PPA v4.8.1 parameters
+# Risk-cap display parameters (1-lot current-week ATM)
+RUPEE_CAP_INR = 1800.0
+
+# Core PPA v4.9.1 parameters
 MAJOR_TF_MIN = 75
 MINOR_TF_MIN = 30
 MAJ_DISP = 1.45
@@ -59,12 +64,15 @@ SWEEP_CLEAR = 2.5
 COOLDOWN = 5
 GIANT_MULT = 2.4
 
-CUTOFF_HR = 14
-CUTOFF_MIN = 45
+# v4.9.1 winning RETEST cutoff: 13:30 IST (last valid bar opens 13:25, closes 13:30)
+CUTOFF_HR = 13
+CUTOFF_MIN = 30
 MIN_RR = 1.5
 MAX_STOP_ADR = 1.5
 NEXT_STOP_BARS = 25
 
+# Index-calibrated Range Guard floors, stop floors, lot specs, and backtested exit rules
+# Note: Update SENSEX lot_size from 20 -> 25 when Jan 2027 lot revision takes effect
 INDICES = [
     {
         "name": "NIFTY",
@@ -73,6 +81,14 @@ INDICES = [
         "yf_ticker": "^NSEI",
         "buffer": 15.0,
         "mintick": 0.05,
+        "abs_break_floor": 22.0,
+        "abs_sweep_floor": 16.0,
+        "abs_tunnel_floor": 80.0,
+        "abs_day_floor": 105.0,
+        "min_stop_floor": 20.0,
+        "lot_size": 65,
+        "ratchet_trig_inr": 2500.0,
+        "ratchet_lock_inr": 1500.0,
     },
     {
         "name": "SENSEX",
@@ -81,6 +97,14 @@ INDICES = [
         "yf_ticker": "^BSESN",
         "buffer": 45.0,
         "mintick": 0.05,
+        "abs_break_floor": 65.0,
+        "abs_sweep_floor": 50.0,
+        "abs_tunnel_floor": 250.0,
+        "abs_day_floor": 320.0,
+        "min_stop_floor": 60.0,
+        "lot_size": 20,
+        "ratchet_trig_inr": None,
+        "ratchet_lock_inr": None,
     },
 ]
 
@@ -109,7 +133,7 @@ def _clean_5m_dataframe(df: pd.DataFrame, now_ist: datetime) -> pd.DataFrame:
     df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp")
     df = df.drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
 
-    # Filter to regular market session (09:15 - 15:25 open timestamps)
+    # Regular NSE/BSE market session (09:15 - 15:25 open timestamps)
     mins = df["timestamp"].dt.hour * 60 + df["timestamp"].dt.minute
     df = df[(mins >= 555) & (mins <= 925)].reset_index(drop=True)
 
@@ -377,7 +401,7 @@ def build_htf_zones_series(df_5m: pd.DataFrame, tf_min: int, d_mult: float, body
 
 
 # ============================================================================
-# 4. CORE PPA v4.8.1 BAR-BY-BAR ENGINE
+# 4. CORE PPA v4.9.1 [RANGE GUARD] BAR-BY-BAR ENGINE
 # ============================================================================
 def _nearest_above(px, min_gap, levels):
     best = None
@@ -395,13 +419,18 @@ def _nearest_below(px, min_gap, levels):
     return best
 
 
-def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dict:
+def evaluate_ppa_v491(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dict:
     n = len(df)
     if n < 50:
         raise RuntimeError(f"Insufficient candles ({n}) for {cfg['name']}")
 
     eff_buffer = cfg["buffer"]
     mintick = cfg["mintick"]
+    abs_break_floor = cfg["abs_break_floor"]
+    abs_sweep_floor = cfg["abs_sweep_floor"]
+    abs_tunnel_floor = cfg["abs_tunnel_floor"]
+    abs_day_floor = cfg["abs_day_floor"]
+    min_stop_floor = cfg["min_stop_floor"]
 
     maj_events = build_htf_zones_series(df, MAJOR_TF_MIN, MAJ_DISP, 0.60, MAJ_BASE_CAP, MAJ_BOS_LEN)
     m30_events = build_htf_zones_series(df, MINOR_TF_MIN, M30_DISP, 0.58, M30_BASE_CAP, M30_BOS_LEN)
@@ -439,6 +468,9 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
     sh_broken = sl_broken = False
     struct_dir = 0
     active_stop = None
+    locked_stop = None
+    locked_tgt = None
+    locked_dir = 0
     last_candle = "NONE"
 
     last_sig_bar = -100
@@ -457,6 +489,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         cur_mins = ts[i].hour * 60 + ts[i].minute
         past_cutoff = cur_mins >= (CUTOFF_HR * 60 + CUTOFF_MIN)
 
+        # --- Create new HTF zones ---
         if maj_events[i] is not None:
             m_ns, m_st, m_sb, m_nd, m_dt, m_db = maj_events[i]
             if m_ns == 1 and m_st is not None and m_sb is not None:
@@ -497,6 +530,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
                     if len(dem_30) > MAX_30_Z:
                         dem_30.pop(0)
 
+        # --- Manage active zones ---
         in_maj_sup = in_maj_dem = in_30_sup = in_30_dem = False
         near_maj_sup = near_maj_dem = near_30_sup = near_30_dem = None
         maj_sup_touch = maj_dem_touch = sup30_touch = dem30_touch = 0
@@ -548,6 +582,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         in_any_dem = in_maj_dem or in_30_dem
         in_any_sup = in_maj_sup or in_30_sup
 
+        # --- Session memory & ADR ---
         if is_new_day:
             if day_high is not None and day_low is not None:
                 pdh2, pdl2 = pdh, pdl
@@ -573,6 +608,9 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             sh_broken = sl_broken = False
             struct_dir = 0
             active_stop = None
+            locked_stop = None
+            locked_tgt = None
+            locked_dir = 0
             last_candle = "NONE"
 
             zone_break_dir = 0
@@ -595,10 +633,11 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             else:
                 ib_locked = True
 
+        # v4.9.1 Range Guard: require meaningful OR break (>= abs_break_floor * 0.5) for two-way flag
         if or_locked:
-            if c[i] > orh:
+            if c[i] > orh + abs_break_floor * 0.5 or h[i] >= orh + abs_break_floor:
                 broke_orh = True
-            if c[i] < orl:
+            if c[i] < orl - abs_break_floor * 0.5 or l[i] <= orl - abs_break_floor:
                 broke_orl = True
 
         inside_or = or_locked and c[i] < orh and c[i] > orl
@@ -612,6 +651,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         fuel_spent = adr_used_pct is not None and adr_used_pct >= FUEL_WARN
         fuel_hard_cap = adr_used_pct is not None and adr_used_pct >= TREND_FUEL
 
+        # --- Candle anatomy & bar stats ---
         br = bar_rng[i]
         ab10 = avg_bar10[i]
         ab20 = avg_bar20[i]
@@ -634,6 +674,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         is_giant_bar = (not np.isnan(ab10)) and br > ab10 * GIANT_MULT
         zone_tol = max(stable_bar * 0.40, mintick * 5.0)
 
+        # Re-arm one-shot zones
         if not in_maj_dem and (near_maj_dem is None or c[i] > near_maj_dem + stable_bar * 1.5):
             maj_dem_armed = True
         if not in_maj_sup and (near_maj_sup is None or c[i] < near_maj_sup - stable_bar * 1.5):
@@ -643,7 +684,8 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         if not in_30_sup and (near_30_sup is None or c[i] < near_30_sup - stable_bar * 1.2):
             sup30_armed = True
 
-        clear_dist = stable_bar * SWEEP_CLEAR
+        # Re-arm one-shot sweeps using v4.9.1 abs_sweep_floor
+        clear_dist = max(stable_bar * SWEEP_CLEAR, abs_sweep_floor)
         if not pdl_arm and pdl is not None and c[i] > pdl + clear_dist:
             pdl_arm = True
         if not pdc_bull_arm and pdc is not None and c[i] > pdc + clear_dist:
@@ -668,6 +710,21 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             else 0.5
         )
 
+        # --- v4.9.1 Dead-Range Guard ---
+        tunnel_win = min(BOX_LEN, i - day_start_bar + 1)
+        tunnel_span = (
+            float(np.max(h[i - tunnel_win + 1 : i + 1])) - float(np.min(l[i - tunnel_win + 1 : i + 1]))
+            if tunnel_win >= 2
+            else day_span
+        )
+        tunnel_floor = max(abs_tunnel_floor, adr5 * 0.28) if adr5 is not None else abs_tunnel_floor
+        day_floor = max(abs_day_floor, adr5 * 0.42) if adr5 is not None else abs_day_floor
+        is_dead_range = ib_locked and (
+            (tunnel_span < abs_tunnel_floor and day_span < day_floor)
+            or (tunnel_span < tunnel_floor and day_span < abs_day_floor and path_eff < CHOP_EFF)
+        )
+
+        # --- Candlestick patterns ---
         pat_bull_pin = pat_bear_pin = pat_bull_eng = pat_bear_eng = False
         pat_mstar = pat_estar = pat_twz_bot = pat_twz_top = pat_bull_ib = pat_bear_ib = False
         if i >= 2 and not np.isnan(hi_ext[i]) and not np.isnan(lo_ext[i]) and not np.isnan(hi_ext[i - 1]):
@@ -733,6 +790,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             else "TWZ" if pat_twz_top else "IB" if pat_bear_ib else ""
         )
 
+        # --- Swing pivots (L=3, R=2) ---
         ph = pl = None
         if i >= SWING_L + SWING_R:
             p = i - SWING_R
@@ -751,7 +809,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             last_sh, last_sh_idx = ph, i - SWING_R
             day_sh = ph
             sh_broken = False
-            if struct_dir == -1:
+            if struct_dir == -1 and locked_dir == 0:
                 active_stop = ph
 
         if pl is not None:
@@ -759,27 +817,28 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             last_sl, last_sl_idx = pl, i - SWING_R
             day_sl = pl
             sl_broken = False
-            if struct_dir == 1:
+            if struct_dir == 1 and locked_dir == 0:
                 active_stop = pl
 
         today_hl = prev_sl_idx is not None and last_sl_idx is not None and prev_sl_idx >= day_start_bar and last_sl > prev_sl
         today_lh = prev_sh_idx is not None and last_sh_idx is not None and prev_sh_idx >= day_start_bar and last_sh < prev_sh
-        is_grind_up = or_locked and not is_whipsaw and c[i] > orh and today_hl and c[i] > last_sl
-        is_grind_dn = or_locked and not is_whipsaw and c[i] < orl and today_lh and c[i] < last_sh
+        is_grind_up = or_locked and not is_whipsaw and not is_dead_range and c[i] > orh and today_hl and c[i] > last_sl
+        is_grind_dn = or_locked and not is_whipsaw and not is_dead_range and c[i] < orl and today_lh and c[i] < last_sh
         is_grind = is_grind_up or is_grind_dn
 
         if is_grind_up:
             struct_dir = 1
-            if active_stop is None or last_sl > active_stop:
+            if locked_dir == 0 and (active_stop is None or last_sl > active_stop):
                 active_stop = last_sl
         elif is_grind_dn:
             struct_dir = -1
-            if active_stop is None or last_sh < active_stop:
+            if locked_dir == 0 and (active_stop is None or last_sh < active_stop):
                 active_stop = last_sh
 
         pos_in_day = (c[i] - day_low) / day_span if day_span > 0 else 0.5
         is_chop = (not is_grind) and (
             inside_or
+            or is_dead_range
             or (inside_ib and path_eff < CHOP_EFF)
             or (path_eff < CHOP_EFF * 0.75 and 0.30 < pos_in_day < 0.70)
         )
@@ -795,28 +854,44 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             bull_bos = True
             sh_broken = True
             struct_dir = 1
-            active_stop = day_sl if day_sl is not None else orl
+            if locked_dir == 0:
+                active_stop = day_sl if day_sl is not None else orl
 
         if or_locked and day_sl is not None and not sl_broken and c[i] < day_sl:
             bear_bos = True
             sl_broken = True
             struct_dir = -1
-            active_stop = day_sh if day_sh is not None else orh
+            if locked_dir == 0:
+                active_stop = day_sh if day_sh is not None else orh
 
         if or_locked and (x_up(orh) or (SHOW_IB and ib_locked and x_up(ibh))) and is_bull and struct_dir <= 0:
             bull_bos = True
             struct_dir = 1
-            active_stop = day_sl if (day_sl is not None and day_sl >= day_low) else orl
+            if locked_dir == 0:
+                active_stop = day_sl if (day_sl is not None and day_sl >= day_low) else orl
 
         if or_locked and (x_dn(orl) or (SHOW_IB and ib_locked and x_dn(ibl))) and is_bear and struct_dir >= 0:
             bear_bos = True
             struct_dir = -1
-            active_stop = day_sh if (day_sh is not None and day_sh <= day_high) else orh
+            if locked_dir == 0:
+                active_stop = day_sh if (day_sh is not None and day_sh <= day_high) else orh
 
         strong_trend_up = is_grind_up or (or_locked and not is_chop and not is_whipsaw and c[i] > orh and struct_dir == 1)
         strong_trend_dn = is_grind_dn or (or_locked and not is_chop and not is_whipsaw and c[i] < orl and struct_dir == -1)
         mid_or_chop = inside_or and ib_locked and 0.30 < or_pos < 0.70
 
+        # --- External walls (computed before signal gating so v4.9.1 minRR gates accurately) ---
+        min_space_gap = max(eff_buffer + 10.0, safe_ab10)
+        next_res = _nearest_above(
+            c[i], min_space_gap,
+            [near_maj_sup, near_30_sup, pdh, pdc, orh, ibh if (SHOW_IB and ib_locked) else None, pdh2],
+        )
+        next_sup = _nearest_below(
+            c[i], min_space_gap,
+            [near_maj_dem, near_30_dem, pdl, pdc, orl, ibl if (SHOW_IB and ib_locked) else None, pdl2],
+        )
+
+        # --- Dual shelves (6-bar flag / 12-bar box) ---
         flag_h = float(np.max(h[i - FLAG_LEN : i])) if i >= FLAG_LEN else np.nan
         flag_l = float(np.min(l[i - FLAG_LEN : i])) if i >= FLAG_LEN else np.nan
         is_tight_flg = (not np.isnan(ab10)) and (not np.isnan(flag_h)) and (flag_h - flag_l) <= ab10 * 2.5
@@ -825,6 +900,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         box_l = float(np.min(l[i - BOX_LEN : i])) if i >= BOX_LEN else np.nan
         is_flat_box = (not np.isnan(ab10)) and (not np.isnan(box_h)) and (box_h - box_l) <= ab10 * 3.4
 
+        # --- Signal primitives ---
         def swept_low(lv):
             if lv is None or i < 1:
                 return False
@@ -864,10 +940,10 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         bull_z_ok = (has_bull_rev_c and i >= 1 and c[i] > h[i - 1]) if (CT_GUARD and strong_trend_dn) else (has_bull_rev_c or is_strong_bull)
         bear_z_ok = (has_bear_rev_c and i >= 1 and c[i] < l[i - 1]) if (CT_GUARD and strong_trend_up) else (has_bear_rev_c or is_strong_bear)
 
-        raw_bull_maj_z = or_locked and in_maj_dem and maj_dem_armed and bull_z_ok and not bull_wf_lock and not is_giant_bar
-        raw_bear_maj_z = or_locked and in_maj_sup and maj_sup_armed and bear_z_ok and not bear_wf_lock and not is_giant_bar
-        raw_bull_30_z = or_locked and in_30_dem and dem30_armed and bull_z_ok and not bull_wf_lock and not is_giant_bar and not raw_bull_maj_z
-        raw_bear_30_z = or_locked and in_30_sup and sup30_armed and bear_z_ok and not bear_wf_lock and not is_giant_bar and not raw_bear_maj_z
+        raw_bull_maj_z = or_locked and not is_dead_range and in_maj_dem and maj_dem_armed and bull_z_ok and not bull_wf_lock and not is_giant_bar
+        raw_bear_maj_z = or_locked and not is_dead_range and in_maj_sup and maj_sup_armed and bear_z_ok and not bear_wf_lock and not is_giant_bar
+        raw_bull_30_z = or_locked and not is_dead_range and in_30_dem and dem30_armed and bull_z_ok and not bull_wf_lock and not is_giant_bar and not raw_bull_maj_z
+        raw_bear_30_z = or_locked and not is_dead_range and in_30_sup and sup30_armed and bear_z_ok and not bear_wf_lock and not is_giant_bar and not raw_bear_maj_z
         raw_bull_zone = raw_bull_maj_z or raw_bull_30_z
         raw_bear_zone = raw_bear_maj_z or raw_bear_30_z
 
@@ -884,16 +960,25 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         bull_sw_ct = (not (CT_GUARD and strong_trend_dn)) or ((has_bull_rev_c or in_any_dem) and i >= 1 and c[i] > h[i - 1])
         bear_sw_ct = (not (CT_GUARD and strong_trend_up)) or ((has_bear_rev_c or in_any_sup) and i >= 1 and c[i] < l[i - 1])
 
+        if is_chop or is_dead_range or is_whipsaw:
+            sw_pdc_b = False
+            sw_pdc_s = False
+
         raw_bull_sweep = or_locked and (sw_pdl or sw_pdc_b or sw_orl or sw_ibl) and bull_sw_ct
         raw_bear_sweep = or_locked and (sw_pdh or sw_pdc_s or sw_orh or sw_ibh) and bear_sw_ct
 
+        ret_bull_lvls = [lbl for lbl, lv in (("PDH", pdh), ("PDL", pdl), ("PDC", pdc), ("ORH", orh)) if retest_bull(lv)]
+        ret_bear_lvls = [lbl for lbl, lv in (("PDH", pdh), ("PDL", pdl), ("PDC", pdc), ("ORL", orl)) if retest_bear(lv)]
+
         raw_bull_retest = (
-            or_locked and not is_chop and not raw_bull_zone and not raw_bull_sweep and not is_giant_bar
-            and (retest_bull(pdh) or retest_bull(pdl) or retest_bull(pdc) or retest_bull(orh))
+            or_locked and not is_chop and not is_dead_range and not is_whipsaw
+            and not raw_bull_zone and not raw_bull_sweep and not is_giant_bar
+            and len(ret_bull_lvls) > 0
         )
         raw_bear_retest = (
-            or_locked and not is_chop and not raw_bear_zone and not raw_bear_sweep and not is_giant_bar
-            and (retest_bear(pdh) or retest_bear(pdl) or retest_bear(pdc) or retest_bear(orl))
+            or_locked and not is_chop and not is_dead_range and not is_whipsaw
+            and not raw_bear_zone and not raw_bear_sweep and not is_giant_bar
+            and len(ret_bear_lvls) > 0
         )
 
         bull_box_snap = is_flat_box and c[i] > box_h and is_strong_bull
@@ -905,57 +990,90 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         bear_shelf_fuel = (not fuel_spent) or strong_trend_dn
 
         raw_bull_shelf = (
-            or_locked and bull_shelf_fuel and not is_whipsaw and not mid_or_chop
+            or_locked and bull_shelf_fuel and not is_chop and not is_whipsaw and not is_dead_range and not mid_or_chop
             and (bull_box_snap or bull_flg_snap) and not is_giant_bar and not raw_bull_zone and not raw_bull_sweep
+            and (orh is not None and c[i] >= orh + abs_break_floor * 0.5)
         )
         raw_bear_shelf = (
-            or_locked and bear_shelf_fuel and not is_whipsaw and not mid_or_chop
+            or_locked and bear_shelf_fuel and not is_chop and not is_whipsaw and not is_dead_range and not mid_or_chop
             and (bear_box_snap or bear_flg_snap) and not is_giant_bar and not raw_bear_zone and not raw_bear_sweep
+            and (orl is not None and c[i] <= orl - abs_break_floor * 0.5)
         )
 
         raw_bull_dir = (
-            or_locked and not is_chop and not is_whipsaw and bull_shelf_fuel
+            or_locked and not is_chop and not is_whipsaw and not is_dead_range and bull_shelf_fuel
             and (bull_bos or x_up(pdh)) and is_strong_bull and not is_giant_bar
             and not raw_bull_zone and not raw_bull_sweep and not raw_bull_retest and not raw_bull_shelf
         )
         raw_bear_dir = (
-            or_locked and not is_chop and not is_whipsaw and bear_shelf_fuel
+            or_locked and not is_chop and not is_whipsaw and not is_dead_range and bear_shelf_fuel
             and (bear_bos or x_dn(pdl)) and is_strong_bear and not is_giant_bar
             and not raw_bear_zone and not raw_bear_sweep and not raw_bear_retest and not raw_bear_shelf
         )
 
-        if raw_bull_zone or raw_bull_sweep or raw_bull_retest:
-            struct_dir = 1
-            active_stop = min(l[i], l[i - 1]) if i >= 1 else l[i]
-        elif raw_bear_zone or raw_bear_sweep or raw_bear_retest:
-            struct_dir = -1
-            active_stop = max(h[i], h[i - 1]) if i >= 1 else h[i]
-        elif raw_bull_shelf:
-            struct_dir = 1
-            active_stop = box_l if bull_box_snap else flag_l
-        elif raw_bear_shelf:
-            struct_dir = -1
-            active_stop = box_h if bear_box_snap else flag_h
+        # --- Candidate stop (with v4.9.1 min_stop_floor) & R:R gate ---
+        raw_bull_stop = (
+            (box_l if bull_box_snap else flag_l) if raw_bull_shelf
+            else (min(l[i], l[i - 1]) if i >= 1 else l[i])
+        )
+        raw_bear_stop = (
+            (box_h if bear_box_snap else flag_h) if raw_bear_shelf
+            else (max(h[i], h[i - 1]) if i >= 1 else h[i])
+        )
+        cand_bull_stop = min(raw_bull_stop, c[i] - min_stop_floor)
+        cand_bear_stop = max(raw_bear_stop, c[i] + min_stop_floor)
+
+        cand_bull_tgt = (next_res - eff_buffer) if next_res is not None else None
+        cand_bear_tgt = (next_sup + eff_buffer) if next_sup is not None else None
+
+        cand_bull_risk = max(c[i] - cand_bull_stop, min_stop_floor)
+        cand_bear_risk = max(cand_bear_stop - c[i], min_stop_floor)
+
+        cand_bull_rr = ((cand_bull_tgt - c[i]) / cand_bull_risk) if cand_bull_tgt is not None else None
+        cand_bear_rr = ((c[i] - cand_bear_tgt) / cand_bear_risk) if cand_bear_tgt is not None else None
+
+        bull_rr_ok = True if ALERT_TIGHT_RR else (cand_bull_tgt is None or (cand_bull_rr is not None and cand_bull_rr >= MIN_RR))
+        bear_rr_ok = True if ALERT_TIGHT_RR else (cand_bear_tgt is None or (cand_bear_rr is not None and cand_bear_rr >= MIN_RR))
 
         can_fire = (not past_cutoff) and (i - last_sig_bar) >= COOLDOWN
 
-        sig_bull_sw_wait = can_fire and raw_bull_sweep and is_giant_bar
-        sig_bear_sw_wait = can_fire and raw_bear_sweep and is_giant_bar
-        sig_bull_maj_z = can_fire and raw_bull_maj_z
-        sig_bear_maj_z = can_fire and raw_bear_maj_z
-        sig_bull_30_z = can_fire and raw_bull_30_z and not sig_bull_maj_z
-        sig_bear_30_z = can_fire and raw_bear_30_z and not sig_bear_maj_z
+        sig_bull_sw_wait = can_fire and raw_bull_sweep and is_giant_bar and bull_rr_ok
+        sig_bear_sw_wait = can_fire and raw_bear_sweep and is_giant_bar and bear_rr_ok
+        sig_bull_maj_z = can_fire and raw_bull_maj_z and bull_rr_ok
+        sig_bear_maj_z = can_fire and raw_bear_maj_z and bear_rr_ok
+        sig_bull_30_z = can_fire and raw_bull_30_z and not sig_bull_maj_z and bull_rr_ok
+        sig_bear_30_z = can_fire and raw_bear_30_z and not sig_bear_maj_z and bear_rr_ok
         sig_bull_zone = sig_bull_maj_z or sig_bull_30_z
         sig_bear_zone = sig_bear_maj_z or sig_bear_30_z
-        sig_bull_sweep = can_fire and raw_bull_sweep and not is_giant_bar and not sig_bull_zone
-        sig_bear_sweep = can_fire and raw_bear_sweep and not is_giant_bar and not sig_bear_zone
-        sig_bull_retest = can_fire and raw_bull_retest and not sig_bull_zone and not sig_bull_sweep
-        sig_bear_retest = can_fire and raw_bear_retest and not sig_bear_zone and not sig_bear_sweep
-        sig_bull_shelf = can_fire and raw_bull_shelf and not sig_bull_zone and not sig_bull_sweep and not sig_bull_retest
-        sig_bear_shelf = can_fire and raw_bear_shelf and not sig_bear_zone and not sig_bear_sweep and not sig_bear_retest
-        sig_bull_dir = can_fire and raw_bull_dir and not sig_bull_zone and not sig_bull_sweep and not sig_bull_retest and not sig_bull_shelf
-        sig_bear_dir = can_fire and raw_bear_dir and not sig_bear_zone and not sig_bear_sweep and not sig_bear_retest and not sig_bear_shelf
+        sig_bull_sweep = can_fire and raw_bull_sweep and not is_giant_bar and not sig_bull_zone and bull_rr_ok
+        sig_bear_sweep = can_fire and raw_bear_sweep and not is_giant_bar and not sig_bear_zone and bear_rr_ok
+        sig_bull_retest = can_fire and raw_bull_retest and not sig_bull_zone and not sig_bull_sweep and bull_rr_ok
+        sig_bear_retest = can_fire and raw_bear_retest and not sig_bear_zone and not sig_bear_sweep and bear_rr_ok
+        sig_bull_shelf = can_fire and raw_bull_shelf and not sig_bull_zone and not sig_bull_sweep and not sig_bull_retest and bull_rr_ok
+        sig_bear_shelf = can_fire and raw_bear_shelf and not sig_bear_zone and not sig_bear_sweep and not sig_bear_retest and bear_rr_ok
+        sig_bull_dir = ALERT_DIR and can_fire and raw_bull_dir and not sig_bull_zone and not sig_bull_sweep and not sig_bull_retest and not sig_bull_shelf and bull_rr_ok
+        sig_bear_dir = ALERT_DIR and can_fire and raw_bear_dir and not sig_bear_zone and not sig_bear_sweep and not sig_bear_retest and not sig_bear_shelf and bear_rr_ok
 
+        # Lock stop & fixed target on fired signal (static v4.9.1 behavior)
+        fired_bull = sig_bull_zone or sig_bull_sweep or sig_bull_retest or sig_bull_shelf or sig_bull_dir
+        fired_bear = sig_bear_zone or sig_bear_sweep or sig_bear_retest or sig_bear_shelf or sig_bear_dir
+
+        if fired_bull:
+            struct_dir = 1
+            locked_dir = 1
+            locked_stop = cand_bull_stop
+            locked_tgt = cand_bull_tgt
+            active_stop = locked_stop
+            last_sig_bar = i
+        elif fired_bear:
+            struct_dir = -1
+            locked_dir = -1
+            locked_stop = cand_bear_stop
+            locked_tgt = cand_bear_tgt
+            active_stop = locked_stop
+            last_sig_bar = i
+
+        # Disarm fired zones / swept levels
         if sig_bull_maj_z:
             maj_dem_armed = False
         if sig_bear_maj_z:
@@ -976,14 +1094,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             if sw_orh: orh_arm = False
             if sw_ibh: ibh_arm = False
 
-        fired_main = (
-            sig_bull_zone or sig_bear_zone or sig_bull_sweep or sig_bear_sweep
-            or sig_bull_retest or sig_bear_retest or sig_bull_shelf or sig_bear_shelf
-            or sig_bull_dir or sig_bear_dir
-        )
-        if fired_main:
-            last_sig_bar = i
-
+        # Strict major-edge candle tracker
         touch_pdl = pdl is not None and l[i] <= pdl + zone_tol and h[i] >= pdl - zone_tol
         touch_pdh = pdh is not None and h[i] >= pdh - zone_tol and l[i] <= pdh + zone_tol
         at_maj_bull_wall = in_maj_dem or in_30_dem or touch_pdl
@@ -999,16 +1110,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
         if at_maj_bear_wall and bear_c_ok and bear_c_txt:
             last_candle = f"{bear_c_txt} ▼"
 
-        min_space_gap = max(eff_buffer + 10.0, safe_ab10)
-        next_res = _nearest_above(
-            c[i], min_space_gap,
-            [near_maj_sup, near_30_sup, pdh, pdc, orh, ibh if (SHOW_IB and ib_locked) else None, pdh2],
-        )
-        next_sup = _nearest_below(
-            c[i], min_space_gap,
-            [near_maj_dem, near_30_dem, pdl, pdc, orl, ibl if (SHOW_IB and ib_locked) else None, pdl2],
-        )
-
+        # Broken-zone Next Stop tracker
         max_scan_pts = adr5 * MAX_STOP_ADR if (adr5 is not None and adr5 > 0) else None
         if broke_sup_bar:
             zone_break_dir = 1
@@ -1035,19 +1137,23 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             zone_break_dir = 0
             zone_next_stop = None
 
+        # --- Final closed bar snapshot ---
         if i == n - 1:
-            target_px = (
-                (next_res - eff_buffer) if (struct_dir == 1 and next_res is not None)
+            eff_stop = locked_stop if locked_stop is not None else active_stop
+            eff_tgt = (
+                locked_tgt if locked_dir != 0
+                else (next_res - eff_buffer) if (struct_dir == 1 and next_res is not None)
                 else (next_sup + eff_buffer) if (struct_dir == -1 and next_sup is not None)
                 else None
             )
-            risk_pts = abs(c[i] - active_stop) if active_stop is not None else None
-            reward_pts = abs(target_px - c[i]) if target_px is not None else None
+            risk_pts = abs(c[i] - eff_stop) if eff_stop is not None else None
+            reward_pts = abs(eff_tgt - c[i]) if eff_tgt is not None else None
             rr_ratio = (reward_pts / risk_pts) if (risk_pts is not None and risk_pts > 0 and reward_pts is not None) else None
 
             regime_txt = (
                 "OPENING RANGE" if not or_locked else
-                "LATE SESSION LOCK" if past_cutoff else
+                "CUTOFF LOCK (13:30)" if past_cutoff else
+                "DEAD RANGE (GUARD)" if is_dead_range else
                 "WHIPSAW (2-WAY)" if is_whipsaw else
                 "EXTREME ADR (TREND)" if fuel_hard_cap else
                 "EXHAUSTED / FLAT" if (fuel_spent and is_chop) else
@@ -1079,23 +1185,19 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             if sig_bull_maj_z:
                 sig_code, sig_dir = "MAJ_ZONE", 1
                 zone_touches = max(1, maj_dem_touch)
-                sig_detail = f"75m DEM · T{zone_touches}" + (f" + {bull_c_txt}" if bull_c_txt else "")
-                sig_label = f"MAJ ZONE ▲ ({sig_detail})"
+                sig_label = f"MAJ ZONE ▲ (75m DEM · T{zone_touches}" + (f" + {bull_c_txt})" if bull_c_txt else ")")
             elif sig_bear_maj_z:
                 sig_code, sig_dir = "MAJ_ZONE", -1
                 zone_touches = max(1, maj_sup_touch)
-                sig_detail = f"75m SUP · T{zone_touches}" + (f" + {bear_c_txt}" if bear_c_txt else "")
-                sig_label = f"MAJ ZONE ▼ ({sig_detail})"
+                sig_label = f"MAJ ZONE ▼ (75m SUP · T{zone_touches}" + (f" + {bear_c_txt})" if bear_c_txt else ")")
             elif sig_bull_30_z:
                 sig_code, sig_dir = "ZONE", 1
                 zone_touches = max(1, dem30_touch)
-                sig_detail = f"30m DEM · T{zone_touches}" + (f" + {bull_c_txt}" if bull_c_txt else "")
-                sig_label = f"ZONE ▲ ({sig_detail})"
+                sig_label = f"ZONE ▲ (30m DEM · T{zone_touches}" + (f" + {bull_c_txt})" if bull_c_txt else ")")
             elif sig_bear_30_z:
                 sig_code, sig_dir = "ZONE", -1
                 zone_touches = max(1, sup30_touch)
-                sig_detail = f"30m SUP · T{zone_touches}" + (f" + {bear_c_txt}" if bear_c_txt else "")
-                sig_label = f"ZONE ▼ ({sig_detail})"
+                sig_label = f"ZONE ▼ (30m SUP · T{zone_touches}" + (f" + {bear_c_txt})" if bear_c_txt else ")")
             elif sig_bull_sweep:
                 sig_code, sig_dir = "SWEEP", 1
                 lvls = [lbl for flag, lbl in ((sw_pdl, "PDL"), (sw_pdc_b, "PDC"), (sw_orl, "ORL"), (sw_ibl, "IBL")) if flag]
@@ -1112,10 +1214,10 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
                 sig_label = "SWEEP ▼ (WAIT PAUSE — Giant Bar)"
             elif sig_bull_retest:
                 sig_code, sig_dir = "RETEST", 1
-                sig_label = "RETEST ▲ (Polarity Flip)"
+                sig_label = f"RETEST ▲ ({'/'.join(ret_bull_lvls)} Polarity Flip)"
             elif sig_bear_retest:
                 sig_code, sig_dir = "RETEST", -1
-                sig_label = "RETEST ▼ (Polarity Flip)"
+                sig_label = f"RETEST ▼ ({'/'.join(ret_bear_lvls)} Polarity Flip)"
             elif sig_bull_shelf:
                 sig_code, sig_dir = "SHELF", 1
                 kind = "Box Snap" if bull_box_snap else "Tight Flag"
@@ -1158,6 +1260,10 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
             final_state = {
                 "name": cfg["name"],
                 "feed_src": feed_src,
+                "lot_size": cfg["lot_size"],
+                "min_stop_floor": min_stop_floor,
+                "ratchet_trig_inr": cfg.get("ratchet_trig_inr"),
+                "ratchet_lock_inr": cfg.get("ratchet_lock_inr"),
                 "close_time": close_ts[i],
                 "spot_close": float(c[i]),
                 "sig_code": sig_code,
@@ -1169,13 +1275,15 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
                 "adr_pct": adr_used_pct,
                 "fuel_spent": fuel_spent,
                 "fuel_hard_cap": fuel_hard_cap,
-                "active_stop": active_stop,
+                "active_stop": eff_stop,
+                "is_locked": locked_dir != 0,
                 "risk_pts": risk_pts,
-                "target_px": target_px,
+                "target_px": eff_tgt,
                 "reward_pts": reward_pts,
                 "rr_ratio": rr_ratio,
                 "next_stop_str": next_stop_str,
                 "is_whipsaw": is_whipsaw,
+                "is_dead_range": is_dead_range,
                 "is_chop": is_chop,
                 "or_locked": or_locked,
                 "past_cutoff": past_cutoff,
@@ -1193,7 +1301,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dic
 
 
 # ============================================================================
-# 5. PURE-OHLC AUDIT GRADE ENGINE (A+ / A / B / C)
+# 5. PURE-OHLC AUDIT GRADE ENGINE (A+ / A / B / C — RETEST-FIRST v4.9.1)
 # ============================================================================
 def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     sig_code = state["sig_code"]
@@ -1212,6 +1320,7 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
         and peer_state["struct_dir"] == eff_dir
         and not peer_state["is_chop"]
         and not peer_state["is_whipsaw"]
+        and not peer_state.get("is_dead_range", False)
     )
     dual_confluence = dual_signal or peer_trend_aligned
 
@@ -1250,7 +1359,7 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     elif late_adr:
         cautions.append(f"Late ADR ({adr:.0f}%)")
     elif trend_adr:
-        if sig_code == "SHELF" and trend_aligned:
+        if sig_code in ("RETEST", "SHELF") and trend_aligned:
             positives.append(f"Trend ADR ({adr:.0f}%)")
         else:
             cautions.append(f"High ADR ({adr:.0f}%)")
@@ -1266,7 +1375,9 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     elif peer_trend_aligned:
         positives.append(f"{peer_state['name']} Aligned")
 
-    if state["is_whipsaw"]:
+    if state["is_dead_range"]:
+        cautions.append("Dead Range Guard")
+    elif state["is_whipsaw"]:
         cautions.append("Whipsaw Regime")
     elif state["is_chop"]:
         cautions.append("Chop / Inside OR")
@@ -1277,22 +1388,24 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     if sig_code == "DIR":
         cautions.append("DIR-Only Trigger")
     if state["past_cutoff"]:
-        cautions.append("Past 14:45 Cutoff")
+        cautions.append("Past 13:30 Cutoff")
 
     yellow_flags = 0
     if tight_rr and not very_tight_rr:
         yellow_flags += 1
     if state["is_chop"]:
         yellow_flags += 1
-    if late_adr or (trend_adr and not (sig_code == "SHELF" and trend_aligned)):
+    if late_adr or (trend_adr and not (sig_code in ("RETEST", "SHELF") and trend_aligned)):
         yellow_flags += 1
     if is_t2_zone:
         yellow_flags += 1
     if sig_code in ("SWEEP_WAIT", "DIR", "NEXT_STOP"):
         yellow_flags += 1
 
+    # Promote RETEST into Tier-1 A+ eligibility for v4.9.1
     is_tier1_aplus_sig = (
-        (sig_code == "MAJ_ZONE" and not is_t2_zone)
+        (sig_code == "RETEST" and (state["outside_or"] or trend_aligned))
+        or (sig_code == "MAJ_ZONE" and not is_t2_zone)
         or (sig_code == "SWEEP")
         or (sig_code == "SHELF" and trend_aligned and state["outside_or"])
     )
@@ -1300,8 +1413,9 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     if (
         very_tight_rr
         or state["is_whipsaw"]
+        or state["is_dead_range"]
         or state["past_cutoff"]
-        or (ext_adr and not (sig_code == "SHELF" and trend_aligned and clean_rr))
+        or (ext_adr and not (sig_code in ("RETEST", "SHELF") and trend_aligned and clean_rr))
         or (sig_code == "DIR" and (tight_rr or state["is_chop"] or state["fuel_spent"]))
         or yellow_flags >= 2
     ):
@@ -1311,23 +1425,23 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
         and prime_rr
         and fresh_adr
         and not state["is_chop"]
-        and (dual_confluence or has_rev_candle)
+        and (dual_confluence or has_rev_candle or (sig_code == "RETEST" and state["outside_or"]))
         and yellow_flags == 0
     ):
         grade = "A+"
     elif (
-        sig_code in ("MAJ_ZONE", "ZONE", "SWEEP", "RETEST", "SHELF")
+        sig_code in ("RETEST", "MAJ_ZONE", "ZONE", "SWEEP", "SHELF")
         and clean_rr
         and not state["is_chop"]
         and not is_t2_zone
-        and ((adr is None or adr < FUEL_WARN) or (sig_code == "SHELF" and trend_aligned and not ext_adr))
+        and ((adr is None or adr < FUEL_WARN) or (sig_code in ("RETEST", "SHELF") and trend_aligned and not ext_adr))
     ):
         grade = "A"
     else:
         grade = "B"
 
     badge_map = {
-        "A+": ("A+ 🟢", "Prime 1-Lot"),
+        "A+": ("A+ 🟢", "Prime 1-Lot RETEST"),
         "A": ("A 🟢", "Standard Valid"),
         "B": ("B 🟡", "Selective — Check Dhan"),
         "C": ("C 🔴", "Low-Edge / Skip"),
@@ -1335,14 +1449,27 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     badge, stance = badge_map[grade]
 
     opt_side = "CE" if eff_dir == 1 else "PE" if eff_dir == -1 else ""
+    opt_cap_pts = RUPEE_CAP_INR / state["lot_size"]
+    r_trig = state.get("ratchet_trig_inr")
+    r_lock = state.get("ratchet_lock_inr")
+
     if grade == "C" or not opt_side:
         opt_guide = "SKIP / WATCH ONLY"
-    elif sig_code in ("MAJ_ZONE", "ZONE"):
-        opt_guide = f"1-ITM {opt_side} (1-Lot Limit)"
-    elif sig_code in ("SWEEP", "SWEEP_WAIT"):
-        opt_guide = f"ATM or 1-ITM {opt_side} (1-Lot Limit)"
+        exit_guide = "No active position — wait for clean RETEST < 13:30 IST"
     else:
-        opt_guide = f"ATM {opt_side} (1-Lot Limit)"
+        opt_guide = (
+            f"1-Lot Current-Week ATM {opt_side} | "
+            f"Init SL -₹{int(RUPEE_CAP_INR)} (-{opt_cap_pts:.1f} opt pts on {state['lot_size']} lot)"
+        )
+        if r_trig is not None and r_lock is not None:
+            trig_pts = r_trig / state["lot_size"]
+            lock_pts = r_lock / state["lot_size"]
+            exit_guide = (
+                f"Ratchet SL to +₹{int(r_lock)} (+{lock_pts:.1f} opt pts) after "
+                f"+₹{int(r_trig)} (+{trig_pts:.1f} pts) | Final: FIXED TGT* or 15:15 EOD"
+            )
+        else:
+            exit_guide = "Hands-Off to FIXED TGT* or 15:15 IST EOD (No Early Book / No Ratchet)"
 
     reasons = (cautions + positives) if grade in ("B", "C") else (positives + cautions)
     why_line = " · ".join(reasons[:4]) if reasons else "Standard Structure"
@@ -1355,6 +1482,7 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
         "dual_confluence": dual_confluence,
         "why": why_line,
         "opt_guide": opt_guide,
+        "exit_guide": exit_guide,
     }
 
 
@@ -1373,14 +1501,36 @@ def format_message(state: dict, audit: dict) -> str:
     else:
         rr_str = f"1:{rr:.1f} ({'CLEAN ✅' if rr >= MIN_RR else 'TIGHT ⚠️'})"
 
-    stop_str = f"{state['active_stop']:.1f} ({state['risk_pts']:.0f} pts)" if state["active_stop"] is not None else "—"
-    tgt_str = f"{state['target_px']:.1f} ({state['reward_pts']:.0f} pts)" if state["target_px"] is not None else "OPEN SKY"
+    lock_mark = "*" if state["is_locked"] else ""
+    stop_str = (
+        f"{state['active_stop']:.1f}{lock_mark} ({state['risk_pts']:.0f} pts | floor {state['min_stop_floor']:.0f})"
+        if state["active_stop"] is not None else "—"
+    )
+    if state["target_px"] is not None:
+        tgt_str = f"{state['target_px']:.1f}{lock_mark} ({state['reward_pts']:.0f} pts)"
+    elif state["risk_pts"] is not None:
+        ref_dir = state["sig_dir"] if state["sig_dir"] != 0 else state["struct_dir"]
+        ref_2r = state["spot_close"] + (2.0 * state["risk_pts"] * ref_dir) if ref_dir != 0 else None
+        tgt_str = f"OPEN SKY (2R ref: {ref_2r:.1f})" if ref_2r is not None else "OPEN SKY"
+    else:
+        tgt_str = "—"
 
     conf_tag = "  |  🔥 DUAL CONFLUENCE" if audit["dual_signal"] else ""
     feed_tag = f" [{state['feed_src']}]" if state["feed_src"] != "SmartAPI" else ""
 
+    if state.get("ratchet_trig_inr") is not None:
+        rules_line = (
+            f"Rules: Hard Spot Stop (No Close Wait) · No Early Book · "
+            f"Ratchet Only After +₹{int(state['ratchet_trig_inr'])} · Cap 1 Win / 2 Stops · Cutoff 13:30 IST"
+        )
+    else:
+        rules_line = (
+            "Rules: Hard Spot Stop (No Close Wait) · No Trail / No BE / No Early Book · "
+            "Cap 1 Win / 2 Stops · Cutoff 13:30 IST"
+        )
+
     lines = [
-        f"PPA v4.8.3 — {state['name']} 5m ({t_str}){feed_tag}",
+        f"PPA v4.9.1 [Range Guard] — {state['name']} 5m ({t_str}){feed_tag}",
         f"Grade: {audit['badge']} ({audit['stance']}){conf_tag}",
         f"Signal: {state['sig_label']}",
         f"Why: {audit['why']}",
@@ -1392,7 +1542,9 @@ def format_message(state: dict, audit: dict) -> str:
         f"Fixed Target: {tgt_str}",
         f"Next Stop: {state['next_stop_str']}",
         "",
-        f"Option Guide: {audit['opt_guide']} · Cutoff 14:45 IST",
+        f"Plan: {audit['opt_guide']}",
+        f"Exit: {audit['exit_guide']}",
+        rules_line,
     ]
     return "\n".join(lines)
 
@@ -1405,9 +1557,10 @@ def main() -> None:
     now_ist = datetime.now(IST)
     cur_mins = now_ist.hour * 60 + now_ist.minute
 
+    # Active RETEST window: 09:30 - 13:45 IST (15m cron buffer past 13:30 cutoff)
     if not force_report:
-        if now_ist.weekday() >= 5 or cur_mins < (9 * 60 + 30) or cur_mins > (14 * 60 + 50):
-            print(f"[{now_ist.strftime('%H:%M:%S IST')}] Outside active alert window. Exiting cleanly.")
+        if now_ist.weekday() >= 5 or cur_mins < (9 * 60 + 30) or cur_mins > (13 * 60 + 45):
+            print(f"[{now_ist.strftime('%H:%M:%S IST')}] Outside v4.9.1 RETEST alert window (09:30-13:45 IST). Exiting cleanly.")
             return
         jitter = random.uniform(5.0, 15.0)
         print(f"[JITTER] Waiting {jitter:.1f}s to avoid :00/:05 shared-IP burst...")
@@ -1428,7 +1581,7 @@ def main() -> None:
             time.sleep(random.uniform(4.0, 6.0))
         try:
             df, feed_src = fetch_5m_with_fallback(smart_api, cfg, now_ist)
-            states[cfg["name"]] = evaluate_ppa(df, cfg, feed_src=feed_src)
+            states[cfg["name"]] = evaluate_ppa_v491(df, cfg, feed_src=feed_src)
         except Exception as exc:
             print(f"[{cfg['name']}] Skipped this cycle due to fetch/eval error: {exc}")
 
@@ -1443,6 +1596,7 @@ def main() -> None:
         "struct_dir": 0,
         "is_chop": True,
         "is_whipsaw": False,
+        "is_dead_range": False,
     }
 
     for cfg in INDICES:
@@ -1456,7 +1610,7 @@ def main() -> None:
 
         bar_age_sec = (now_ist - st["close_time"]).total_seconds()
         is_fresh = bar_age_sec <= MAX_BAR_AGE_SEC
-        has_signal = st["sig_code"] != "STATUS"
+        has_allowed_signal = st["sig_code"] in ALLOWED_SIGNALS
 
         print(
             f"[{name} | {st['feed_src']}] {st['close_time'].strftime('%Y-%m-%d %H:%M IST')} | "
@@ -1473,7 +1627,7 @@ def main() -> None:
             print(f"[{name}] Skipping stale bar (age {bar_age_sec:.0f}s > {MAX_BAR_AGE_SEC}s).")
             continue
 
-        if not has_signal:
+        if not has_allowed_signal:
             continue
 
         if not ALERT_TIGHT_RR and st["rr_ratio"] is not None and st["rr_ratio"] < MIN_RR:
