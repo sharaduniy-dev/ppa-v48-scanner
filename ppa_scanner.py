@@ -1,6 +1,7 @@
 import os
 import time
 import math
+import random
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -8,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pyotp
 import requests
+import yfinance as yf
 from SmartApi import SmartConnect
 
 # ============================================================================
@@ -23,8 +25,9 @@ MIN_GRADE = "C"
 ALERT_DIR = False           # DIR is lowest-priority confirmation; keep False for cleaner alerts
 ALERT_NEXT_STOP = True      # Alert when an active 75m/30m zone breaks on close
 ALERT_TIGHT_RR = True       # Keep True when auditing Week 1; Audit Grade will flag TIGHT R:R
+USE_YF_FALLBACK = True      # Automatically fall back to Yahoo Finance if SmartAPI rate-limits
 MAX_BAR_AGE_SEC = 660       # 11m tolerance for GitHub Actions cron queue delays + runner spin-up
-HISTORY_DAYS = 12           # ~8-9 trading days: covers 75m 14-bar SMA (~3 days) + 5-day ADR with lighter payload
+HISTORY_DAYS = 12           # ~8-9 trading days: covers 75m 14-bar SMA (~3 days) + 5-day ADR
 
 # Exact PPA v4.8.1 parameters
 MAJOR_TF_MIN = 75
@@ -67,6 +70,7 @@ INDICES = [
         "name": "NIFTY",
         "exchange": "NSE",
         "token": "99926000",
+        "yf_ticker": "^NSEI",
         "buffer": 15.0,
         "mintick": 0.05,
     },
@@ -74,6 +78,7 @@ INDICES = [
         "name": "SENSEX",
         "exchange": "BSE",
         "token": "99919000",
+        "yf_ticker": "^BSESN",
         "buffer": 45.0,
         "mintick": 0.05,
     },
@@ -88,8 +93,34 @@ def _is_rate_limit_err(err_msg: str) -> bool:
     return any(k in low for k in RATE_LIMIT_KEYWORDS)
 
 
+def _clean_5m_dataframe(df: pd.DataFrame, now_ist: datetime) -> pd.DataFrame:
+    df = df.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df = df.dropna(subset=["timestamp"])
+    if df["timestamp"].dt.tz is None:
+        df["timestamp"] = df["timestamp"].dt.tz_localize(IST)
+    else:
+        df["timestamp"] = df["timestamp"].dt.tz_convert(IST)
+
+    for col in ("open", "high", "low", "close"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "volume" not in df.columns:
+        df["volume"] = 0
+    df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp")
+    df = df.drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+
+    # Filter to regular market session (09:15 - 15:25 open timestamps)
+    mins = df["timestamp"].dt.hour * 60 + df["timestamp"].dt.minute
+    df = df[(mins >= 555) & (mins <= 925)].reset_index(drop=True)
+
+    # Exclude any live/unclosed forming 5-minute bar
+    df["close_time"] = df["timestamp"] + timedelta(minutes=5)
+    df = df[df["close_time"] <= now_ist].reset_index(drop=True)
+    return df
+
+
 # ============================================================================
-# 2. ANGEL ONE SMARTAPI & TELEGRAM HELPERS
+# 2. ANGEL ONE SMARTAPI, YFINANCE FALLBACK & TELEGRAM HELPERS
 # ============================================================================
 def login_smartapi(max_attempts: int = 3) -> SmartConnect:
     api_key = os.environ["ANGEL_API_KEY"].strip()
@@ -103,7 +134,7 @@ def login_smartapi(max_attempts: int = 3) -> SmartConnect:
             totp = pyotp.TOTP(totp_secret).now()
             obj = SmartConnect(api_key=api_key)
             resp = obj.generateSession(client_id, pin, totp)
-            if resp and resp.get("status"):
+            if isinstance(resp, dict) and resp.get("status"):
                 return obj
             last_err = f"SmartAPI login failed: {resp}"
         except Exception as exc:
@@ -111,18 +142,18 @@ def login_smartapi(max_attempts: int = 3) -> SmartConnect:
 
         if attempt < max_attempts - 1:
             sleep_s = 5.0 * (attempt + 1) if _is_rate_limit_err(str(last_err)) else 2.5 * (attempt + 1)
-            print(f"[AUTH] Retry {attempt + 1}/{max_attempts - 1} after {sleep_s:.1f}s -> {last_err}")
+            print(f"[AUTH] Retry {attempt + 1}/{max_attempts - 1} in {sleep_s:.1f}s -> {last_err}")
             time.sleep(sleep_s)
 
     raise RuntimeError(f"SmartAPI login failed after {max_attempts} attempts: {last_err}")
 
 
-def fetch_5m_candles(
+def fetch_5m_candles_smartapi(
     obj: SmartConnect,
     exchange: str,
     token: str,
     now_ist: datetime,
-    max_attempts: int = 4,
+    max_attempts: int = 3,
 ) -> pd.DataFrame:
     from_dt = (now_ist - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d 09:15")
     to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
@@ -140,43 +171,66 @@ def fetch_5m_candles(
         try:
             resp = obj.getCandleData(params)
             if isinstance(resp, dict) and resp.get("status") and isinstance(resp.get("data"), list) and len(resp["data"]) > 0:
-                df = pd.DataFrame(
+                raw = pd.DataFrame(
                     resp["data"],
                     columns=["timestamp", "open", "high", "low", "close", "volume"],
                 )
-                df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
-                df = df.dropna(subset=["timestamp"])
-                if df["timestamp"].dt.tz is None:
-                    df["timestamp"] = df["timestamp"].dt.tz_localize(IST)
-                else:
-                    df["timestamp"] = df["timestamp"].dt.tz_convert(IST)
-
-                for col in ("open", "high", "low", "close"):
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp")
-                df = df.drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
-
-                # Filter to regular market session (09:15 - 15:25 open timestamps)
-                mins = df["timestamp"].dt.hour * 60 + df["timestamp"].dt.minute
-                df = df[(mins >= 555) & (mins <= 925)].reset_index(drop=True)
-
-                # Exclude any live/unclosed forming 5-minute bar
-                df["close_time"] = df["timestamp"] + timedelta(minutes=5)
-                df = df[df["close_time"] <= now_ist].reset_index(drop=True)
-                return df
+                return _clean_5m_dataframe(raw, now_ist)
             last_err = f"Empty/error SmartAPI response: {resp}"
         except Exception as exc:
             last_err = str(exc)
 
         if attempt < max_attempts - 1:
-            if _is_rate_limit_err(str(last_err)):
-                sleep_s = 6.0 * (2 ** attempt)  # 6s, 12s, 24s
-            else:
-                sleep_s = 2.5 * (attempt + 1)
-            print(f"[{exchange}:{token}] Retry {attempt + 1}/{max_attempts - 1} in {sleep_s:.1f}s -> {last_err}")
+            sleep_s = 5.0 * (2 ** attempt) if _is_rate_limit_err(str(last_err)) else 2.5 * (attempt + 1)
+            print(f"[{exchange}:{token}] SmartAPI retry {attempt + 1}/{max_attempts - 1} in {sleep_s:.1f}s -> {last_err}")
             time.sleep(sleep_s)
 
-    raise RuntimeError(f"Failed to fetch 5m candles for {exchange}:{token} -> {last_err}")
+    raise RuntimeError(f"SmartAPI fetch failed for {exchange}:{token} -> {last_err}")
+
+
+def fetch_5m_candles_yfinance(yf_ticker: str, now_ist: datetime) -> pd.DataFrame:
+    hist = yf.Ticker(yf_ticker).history(period="15d", interval="5m", auto_adjust=False)
+    if hist is None or hist.empty:
+        raise RuntimeError(f"yfinance returned empty data for {yf_ticker}")
+
+    hist = hist.reset_index()
+    if isinstance(hist.columns, pd.MultiIndex):
+        hist.columns = [c[0] if isinstance(c, tuple) else c for c in hist.columns]
+
+    ts_col = hist.columns[0]
+    hist = hist.rename(columns={ts_col: "timestamp"})
+    hist.columns = [str(c).lower() for c in hist.columns]
+
+    needed = ["timestamp", "open", "high", "low", "close"]
+    if not all(col in hist.columns for col in needed):
+        raise RuntimeError(f"yfinance missing OHLC columns for {yf_ticker}: {list(hist.columns)}")
+
+    cols = needed + (["volume"] if "volume" in hist.columns else [])
+    return _clean_5m_dataframe(hist[cols], now_ist)
+
+
+def fetch_5m_with_fallback(
+    smart_api: SmartConnect | None,
+    cfg: dict,
+    now_ist: datetime,
+) -> tuple[pd.DataFrame, str]:
+    if smart_api is not None:
+        try:
+            df = fetch_5m_candles_smartapi(smart_api, cfg["exchange"], cfg["token"], now_ist)
+            if len(df) >= 50:
+                return df, "SmartAPI"
+            raise RuntimeError(f"Insufficient SmartAPI rows ({len(df)})")
+        except Exception as exc:
+            print(f"[{cfg['name']}] SmartAPI failed -> {exc}")
+            if not USE_YF_FALLBACK:
+                raise
+
+    if USE_YF_FALLBACK:
+        print(f"[{cfg['name']}] Switching to yfinance fallback ({cfg['yf_ticker']})...")
+        df = fetch_5m_candles_yfinance(cfg["yf_ticker"], now_ist)
+        return df, "yfinance Fallback"
+
+    raise RuntimeError(f"No data source available for {cfg['name']}")
 
 
 def send_telegram(text: str) -> None:
@@ -206,11 +260,6 @@ def send_telegram(text: str) -> None:
 # 3. HTF RESAMPLING & NON-REPAINTING S&D ENGINE (75m & 30m)
 # ============================================================================
 def build_htf_zones_series(df_5m: pd.DataFrame, tf_min: int, d_mult: float, body_min: float, base_cap: float, bos_len: int):
-    """
-    Resamples 5m NSE/BSE bars into exact session-aligned HTF bars (09:15 anchor)
-    and computes non-repainting zone creation events emitted on the first 5m bar
-    of the next HTF bucket (equivalent to Pine request.security(..., [v[1]], lookahead=on)).
-    """
     dates = df_5m["timestamp"].dt.date
     mins_since_open = (df_5m["timestamp"].dt.hour * 60 + df_5m["timestamp"].dt.minute) - 555
     bucket_id = mins_since_open // tf_min
@@ -346,7 +395,7 @@ def _nearest_below(px, min_gap, levels):
     return best
 
 
-def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
+def evaluate_ppa(df: pd.DataFrame, cfg: dict, feed_src: str = "SmartAPI") -> dict:
     n = len(df)
     if n < 50:
         raise RuntimeError(f"Insufficient candles ({n}) for {cfg['name']}")
@@ -1108,6 +1157,7 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
 
             final_state = {
                 "name": cfg["name"],
+                "feed_src": feed_src,
                 "close_time": close_ts[i],
                 "spot_close": float(c[i]),
                 "sig_code": sig_code,
@@ -1327,9 +1377,10 @@ def format_message(state: dict, audit: dict) -> str:
     tgt_str = f"{state['target_px']:.1f} ({state['reward_pts']:.0f} pts)" if state["target_px"] is not None else "OPEN SKY"
 
     conf_tag = "  |  🔥 DUAL CONFLUENCE" if audit["dual_signal"] else ""
+    feed_tag = f" [{state['feed_src']}]" if state["feed_src"] != "SmartAPI" else ""
 
     lines = [
-        f"PPA v4.8.3 — {state['name']} 5m ({t_str})",
+        f"PPA v4.8.3 — {state['name']} 5m ({t_str}){feed_tag}",
         f"Grade: {audit['badge']} ({audit['stance']}){conf_tag}",
         f"Signal: {state['sig_label']}",
         f"Why: {audit['why']}",
@@ -1358,30 +1409,57 @@ def main() -> None:
         if now_ist.weekday() >= 5 or cur_mins < (9 * 60 + 30) or cur_mins > (14 * 60 + 50):
             print(f"[{now_ist.strftime('%H:%M:%S IST')}] Outside active alert window. Exiting cleanly.")
             return
+        jitter = random.uniform(5.0, 15.0)
+        print(f"[JITTER] Waiting {jitter:.1f}s to avoid :00/:05 shared-IP burst...")
+        time.sleep(jitter)
+        now_ist = datetime.now(IST)
 
-    smart_api = login_smartapi()
+    smart_api = None
+    try:
+        smart_api = login_smartapi()
+    except Exception as exc:
+        print(f"[AUTH] SmartAPI login unavailable -> {exc}")
+        if not USE_YF_FALLBACK:
+            raise
+
     states = {}
-
     for idx, cfg in enumerate(INDICES):
-        if idx > 0:
-            time.sleep(2.5)
-        df = fetch_5m_candles(smart_api, cfg["exchange"], cfg["token"], now_ist)
-        states[cfg["name"]] = evaluate_ppa(df, cfg)
+        if idx > 0 and smart_api is not None:
+            time.sleep(random.uniform(4.0, 6.0))
+        try:
+            df, feed_src = fetch_5m_with_fallback(smart_api, cfg, now_ist)
+            states[cfg["name"]] = evaluate_ppa(df, cfg, feed_src=feed_src)
+        except Exception as exc:
+            print(f"[{cfg['name']}] Skipped this cycle due to fetch/eval error: {exc}")
+
+    if not states:
+        raise RuntimeError("Both NIFTY and SENSEX failed to fetch from SmartAPI and fallback.")
 
     min_rank = GRADE_RANK.get(MIN_GRADE, 1)
+    dummy_peer = {
+        "name": "PEER",
+        "sig_dir": 0,
+        "sig_code": "STATUS",
+        "struct_dir": 0,
+        "is_chop": True,
+        "is_whipsaw": False,
+    }
 
     for cfg in INDICES:
         name = cfg["name"]
+        if name not in states:
+            continue
         peer_name = "SENSEX" if name == "NIFTY" else "NIFTY"
         st = states[name]
-        audit = compute_audit_grade(st, states[peer_name])
+        peer_st = states.get(peer_name, dummy_peer)
+        audit = compute_audit_grade(st, peer_st)
 
         bar_age_sec = (now_ist - st["close_time"]).total_seconds()
         is_fresh = bar_age_sec <= MAX_BAR_AGE_SEC
         has_signal = st["sig_code"] != "STATUS"
 
         print(
-            f"[{name}] {st['close_time'].strftime('%Y-%m-%d %H:%M IST')} | "
+            f"[{name} | {st['feed_src']}] {st['close_time'].strftime('%Y-%m-%d %H:%M IST')} | "
             f"Sig={st['sig_label']} | Grade={audit['grade']} | "
             f"Age={bar_age_sec:.0f}s | Why={audit['why']}"
         )
