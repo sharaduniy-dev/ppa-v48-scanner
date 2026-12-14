@@ -23,8 +23,8 @@ MIN_GRADE = "C"
 ALERT_DIR = False           # DIR is lowest-priority confirmation; keep False for cleaner alerts
 ALERT_NEXT_STOP = True      # Alert when an active 75m/30m zone breaks on close
 ALERT_TIGHT_RR = True       # Keep True when auditing Week 1; Audit Grade will flag TIGHT R:R
-MAX_BAR_AGE_SEC = 330       # Ignore stale bars (5m 30s tolerance for cron + runner spin-up)
-HISTORY_DAYS = 22           # Enough trading days for 75m 14-bar SMA + 5-day ADR
+MAX_BAR_AGE_SEC = 660       # 11m tolerance for GitHub Actions cron queue delays + runner spin-up
+HISTORY_DAYS = 12           # ~8-9 trading days: covers 75m 14-bar SMA (~3 days) + 5-day ADR with lighter payload
 
 # Exact PPA v4.8.1 parameters
 MAJOR_TF_MIN = 75
@@ -80,26 +80,50 @@ INDICES = [
 ]
 
 GRADE_RANK = {"A+": 4, "A": 3, "B": 2, "C": 1}
+RATE_LIMIT_KEYWORDS = ("exceeding access rate", "access denied", "rate limit", "ab1004")
+
+
+def _is_rate_limit_err(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return any(k in low for k in RATE_LIMIT_KEYWORDS)
 
 
 # ============================================================================
 # 2. ANGEL ONE SMARTAPI & TELEGRAM HELPERS
 # ============================================================================
-def login_smartapi() -> SmartConnect:
+def login_smartapi(max_attempts: int = 3) -> SmartConnect:
     api_key = os.environ["ANGEL_API_KEY"].strip()
     client_id = os.environ["ANGEL_CLIENT_ID"].strip()
     pin = os.environ["ANGEL_PIN"].strip()
     totp_secret = os.environ["ANGEL_TOTP_SECRET"].strip().replace(" ", "")
 
-    totp = pyotp.TOTP(totp_secret).now()
-    obj = SmartConnect(api_key=api_key)
-    resp = obj.generateSession(client_id, pin, totp)
-    if not resp or not resp.get("status"):
-        raise RuntimeError(f"SmartAPI login failed: {resp}")
-    return obj
+    last_err = None
+    for attempt in range(max_attempts):
+        try:
+            totp = pyotp.TOTP(totp_secret).now()
+            obj = SmartConnect(api_key=api_key)
+            resp = obj.generateSession(client_id, pin, totp)
+            if resp and resp.get("status"):
+                return obj
+            last_err = f"SmartAPI login failed: {resp}"
+        except Exception as exc:
+            last_err = str(exc)
+
+        if attempt < max_attempts - 1:
+            sleep_s = 5.0 * (attempt + 1) if _is_rate_limit_err(str(last_err)) else 2.5 * (attempt + 1)
+            print(f"[AUTH] Retry {attempt + 1}/{max_attempts - 1} after {sleep_s:.1f}s -> {last_err}")
+            time.sleep(sleep_s)
+
+    raise RuntimeError(f"SmartAPI login failed after {max_attempts} attempts: {last_err}")
 
 
-def fetch_5m_candles(obj: SmartConnect, exchange: str, token: str, now_ist: datetime) -> pd.DataFrame:
+def fetch_5m_candles(
+    obj: SmartConnect,
+    exchange: str,
+    token: str,
+    now_ist: datetime,
+    max_attempts: int = 4,
+) -> pd.DataFrame:
     from_dt = (now_ist - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d 09:15")
     to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
 
@@ -112,15 +136,21 @@ def fetch_5m_candles(obj: SmartConnect, exchange: str, token: str, now_ist: date
     }
 
     last_err = None
-    for attempt in range(2):
+    for attempt in range(max_attempts):
         try:
             resp = obj.getCandleData(params)
-            if resp and resp.get("status") and resp.get("data"):
+            if isinstance(resp, dict) and resp.get("status") and isinstance(resp.get("data"), list) and len(resp["data"]) > 0:
                 df = pd.DataFrame(
                     resp["data"],
                     columns=["timestamp", "open", "high", "low", "close", "volume"],
                 )
-                df["timestamp"] = pd.to_datetime(df["timestamp"]).dt.tz_convert(IST)
+                df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+                df = df.dropna(subset=["timestamp"])
+                if df["timestamp"].dt.tz is None:
+                    df["timestamp"] = df["timestamp"].dt.tz_localize(IST)
+                else:
+                    df["timestamp"] = df["timestamp"].dt.tz_convert(IST)
+
                 for col in ("open", "high", "low", "close"):
                     df[col] = pd.to_numeric(df[col], errors="coerce")
                 df = df.dropna(subset=["open", "high", "low", "close"]).sort_values("timestamp")
@@ -137,7 +167,14 @@ def fetch_5m_candles(obj: SmartConnect, exchange: str, token: str, now_ist: date
             last_err = f"Empty/error SmartAPI response: {resp}"
         except Exception as exc:
             last_err = str(exc)
-        time.sleep(1.5)
+
+        if attempt < max_attempts - 1:
+            if _is_rate_limit_err(str(last_err)):
+                sleep_s = 6.0 * (2 ** attempt)  # 6s, 12s, 24s
+            else:
+                sleep_s = 2.5 * (attempt + 1)
+            print(f"[{exchange}:{token}] Retry {attempt + 1}/{max_attempts - 1} in {sleep_s:.1f}s -> {last_err}")
+            time.sleep(sleep_s)
 
     raise RuntimeError(f"Failed to fetch 5m candles for {exchange}:{token} -> {last_err}")
 
@@ -151,9 +188,18 @@ def send_telegram(text: str) -> None:
         "text": text,
         "disable_web_page_preview": True,
     }
-    r = requests.post(url, json=payload, timeout=15)
-    if not r.ok:
-        raise RuntimeError(f"Telegram send failed ({r.status_code}): {r.text}")
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = requests.post(url, json=payload, timeout=15)
+            if r.ok:
+                return
+            last_err = f"Telegram send failed ({r.status_code}): {r.text}"
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt < 2:
+            time.sleep(2.0 * (attempt + 1))
+    raise RuntimeError(last_err)
 
 
 # ============================================================================
@@ -261,7 +307,6 @@ def build_htf_zones_series(df_5m: pd.DataFrame, tf_min: int, d_mult: float, body
             s_top[k] = st
             s_bot[k] = sb
 
-    # Map bucket key -> index in htf array
     key_to_idx = {key: idx for idx, key in enumerate(htf.index)}
     n5 = len(df_5m)
     events = [None] * n5
@@ -326,11 +371,9 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
     hi_ext = pd.Series(h).rolling(EXT_LOOKBK, min_periods=EXT_LOOKBK).max().to_numpy()
     lo_ext = pd.Series(l).rolling(EXT_LOOKBK, min_periods=EXT_LOOKBK).min().to_numpy()
 
-    # Active zone lists: dicts with {top, bot, cnt, was_in, last_b}
     maj_sup, maj_dem, sup_30, dem_30 = [], [], [], []
     maj_dem_armed = maj_sup_armed = dem30_armed = sup30_armed = True
 
-    # Session memory
     day_high = day_low = None
     pdh = pdl = pdc = pdh2 = pdl2 = None
     orh = orl = ibh = ibl = None
@@ -365,7 +408,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         cur_mins = ts[i].hour * 60 + ts[i].minute
         past_cutoff = cur_mins >= (CUTOFF_HR * 60 + CUTOFF_MIN)
 
-        # --- Create new HTF zones ---
         if maj_events[i] is not None:
             m_ns, m_st, m_sb, m_nd, m_dt, m_db = maj_events[i]
             if m_ns == 1 and m_st is not None and m_sb is not None:
@@ -406,7 +448,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
                     if len(dem_30) > MAX_30_Z:
                         dem_30.pop(0)
 
-        # --- Manage active zones ---
         in_maj_sup = in_maj_dem = in_30_sup = in_30_dem = False
         near_maj_sup = near_maj_dem = near_30_sup = near_30_dem = None
         maj_sup_touch = maj_dem_touch = sup30_touch = dem30_touch = 0
@@ -458,7 +499,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         in_any_dem = in_maj_dem or in_30_dem
         in_any_sup = in_maj_sup or in_30_sup
 
-        # --- Session memory & ADR ---
         if is_new_day:
             if day_high is not None and day_low is not None:
                 pdh2, pdl2 = pdh, pdl
@@ -523,7 +563,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         fuel_spent = adr_used_pct is not None and adr_used_pct >= FUEL_WARN
         fuel_hard_cap = adr_used_pct is not None and adr_used_pct >= TREND_FUEL
 
-        # --- Candle anatomy & strict local-extreme patterns ---
         br = bar_rng[i]
         ab10 = avg_bar10[i]
         ab20 = avg_bar20[i]
@@ -546,7 +585,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         is_giant_bar = (not np.isnan(ab10)) and br > ab10 * GIANT_MULT
         zone_tol = max(stable_bar * 0.40, mintick * 5.0)
 
-        # Re-arm one-shot zones
         if not in_maj_dem and (near_maj_dem is None or c[i] > near_maj_dem + stable_bar * 1.5):
             maj_dem_armed = True
         if not in_maj_sup and (near_maj_sup is None or c[i] < near_maj_sup - stable_bar * 1.5):
@@ -556,7 +594,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         if not in_30_sup and (near_30_sup is None or c[i] < near_30_sup - stable_bar * 1.2):
             sup30_armed = True
 
-        # Re-arm one-shot sweeps
         clear_dist = stable_bar * SWEEP_CLEAR
         if not pdl_arm and pdl is not None and c[i] > pdl + clear_dist:
             pdl_arm = True
@@ -582,7 +619,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
             else 0.5
         )
 
-        # Candlestick patterns
         pat_bull_pin = pat_bear_pin = pat_bull_eng = pat_bear_eng = False
         pat_mstar = pat_estar = pat_twz_bot = pat_twz_top = pat_bull_ib = pat_bear_ib = False
         if i >= 2 and not np.isnan(hi_ext[i]) and not np.isnan(lo_ext[i]) and not np.isnan(hi_ext[i - 1]):
@@ -648,7 +684,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
             else "TWZ" if pat_twz_top else "IB" if pat_bear_ib else ""
         )
 
-        # --- Swing pivots (L=3, R=2) ---
         ph = pl = None
         if i >= SWING_L + SWING_R:
             p = i - SWING_R
@@ -700,7 +735,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
             or (path_eff < CHOP_EFF * 0.75 and 0.30 < pos_in_day < 0.70)
         )
 
-        # Crossovers
         def x_up(lv):
             return i >= 1 and lv is not None and c[i - 1] <= lv and c[i] > lv
 
@@ -734,7 +768,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         strong_trend_dn = is_grind_dn or (or_locked and not is_chop and not is_whipsaw and c[i] < orl and struct_dir == -1)
         mid_or_chop = inside_or and ib_locked and 0.30 < or_pos < 0.70
 
-        # --- Dual shelves (6-bar flag / 12-bar box) ---
         flag_h = float(np.max(h[i - FLAG_LEN : i])) if i >= FLAG_LEN else np.nan
         flag_l = float(np.min(l[i - FLAG_LEN : i])) if i >= FLAG_LEN else np.nan
         is_tight_flg = (not np.isnan(ab10)) and (not np.isnan(flag_h)) and (flag_h - flag_l) <= ab10 * 2.5
@@ -743,7 +776,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         box_l = float(np.min(l[i - BOX_LEN : i])) if i >= BOX_LEN else np.nan
         is_flat_box = (not np.isnan(ab10)) and (not np.isnan(box_h)) and (box_h - box_l) <= ab10 * 3.4
 
-        # --- Signals ---
         def swept_low(lv):
             if lv is None or i < 1:
                 return False
@@ -843,7 +875,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
             and not raw_bear_zone and not raw_bear_sweep and not raw_bear_retest and not raw_bear_shelf
         )
 
-        # Live structural stop assignment
         if raw_bull_zone or raw_bull_sweep or raw_bull_retest:
             struct_dir = 1
             active_stop = min(l[i], l[i - 1]) if i >= 1 else l[i]
@@ -876,7 +907,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         sig_bull_dir = can_fire and raw_bull_dir and not sig_bull_zone and not sig_bull_sweep and not sig_bull_retest and not sig_bull_shelf
         sig_bear_dir = can_fire and raw_bear_dir and not sig_bear_zone and not sig_bear_sweep and not sig_bear_retest and not sig_bear_shelf
 
-        # Disarm fired zones / swept levels
         if sig_bull_maj_z:
             maj_dem_armed = False
         if sig_bear_maj_z:
@@ -905,7 +935,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         if fired_main:
             last_sig_bar = i
 
-        # Strict major-edge candle tracker
         touch_pdl = pdl is not None and l[i] <= pdl + zone_tol and h[i] >= pdl - zone_tol
         touch_pdh = pdh is not None and h[i] >= pdh - zone_tol and l[i] <= pdh + zone_tol
         at_maj_bull_wall = in_maj_dem or in_30_dem or touch_pdl
@@ -921,7 +950,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
         if at_maj_bear_wall and bear_c_ok and bear_c_txt:
             last_candle = f"{bear_c_txt} ▼"
 
-        # --- External-wall targets & broken-zone next stop ---
         min_space_gap = max(eff_buffer + 10.0, safe_ab10)
         next_res = _nearest_above(
             c[i], min_space_gap,
@@ -958,7 +986,6 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
             zone_break_dir = 0
             zone_next_stop = None
 
-        # Capture latest closed bar snapshot
         if i == n - 1:
             target_px = (
                 (next_res - eff_buffer) if (struct_dir == 1 and next_res is not None)
@@ -995,11 +1022,9 @@ def evaluate_ppa(df: pd.DataFrame, cfg: dict) -> dict:
                 "CLEAR AIR"
             )
 
-            # Determine active signal on the final bar
             sig_code = "STATUS"
             sig_label = "STATUS CHECK"
             sig_dir = 0
-            sig_detail = ""
             zone_touches = 0
 
             if sig_bull_maj_z:
@@ -1127,7 +1152,6 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     rr = state["rr_ratio"]
     adr = state["adr_pct"]
 
-    # Peer confluence check (NIFTY <-> SENSEX)
     dual_signal = (
         sig_dir != 0
         and peer_state["sig_dir"] == sig_dir
@@ -1148,20 +1172,17 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     has_rev_candle = state["edge_candle"] in ("PIN", "ENG", "M-STAR", "E-STAR", "TWZ")
     is_t2_zone = sig_code in ("MAJ_ZONE", "ZONE") and state["zone_touches"] >= 2
 
-    # Space (R:R) classification (OPEN SKY = no nearby opposing wall -> clean)
     is_open_sky = state["target_px"] is None and state["risk_pts"] is not None
     very_tight_rr = (rr is not None) and (rr < 1.2)
     tight_rr = (rr is not None) and (rr < MIN_RR)
     clean_rr = is_open_sky or (rr is not None and rr >= MIN_RR)
     prime_rr = is_open_sky or (rr is not None and rr >= 2.0)
 
-    # ADR Fuel classification
     fresh_adr = adr is not None and adr < 80.0
     late_adr = adr is not None and 80.0 <= adr < FUEL_WARN
     trend_adr = adr is not None and FUEL_WARN <= adr < TREND_FUEL
     ext_adr = adr is not None and adr >= TREND_FUEL
 
-    # Build positive and caution reason tags
     positives = []
     cautions = []
 
@@ -1208,7 +1229,6 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     if state["past_cutoff"]:
         cautions.append("Past 14:45 Cutoff")
 
-    # Yellow-flag count
     yellow_flags = 0
     if tight_rr and not very_tight_rr:
         yellow_flags += 1
@@ -1221,7 +1241,6 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     if sig_code in ("SWEEP_WAIT", "DIR", "NEXT_STOP"):
         yellow_flags += 1
 
-    # Hard Grade Decision
     is_tier1_aplus_sig = (
         (sig_code == "MAJ_ZONE" and not is_t2_zone)
         or (sig_code == "SWEEP")
@@ -1265,7 +1284,6 @@ def compute_audit_grade(state: dict, peer_state: dict) -> dict:
     }
     badge, stance = badge_map[grade]
 
-    # 1-Lot Option Guide aligned with PPA v4.8.1 playbook
     opt_side = "CE" if eff_dir == 1 else "PE" if eff_dir == -1 else ""
     if grade == "C" or not opt_side:
         opt_guide = "SKIP / WATCH ONLY"
@@ -1336,7 +1354,6 @@ def main() -> None:
     now_ist = datetime.now(IST)
     cur_mins = now_ist.hour * 60 + now_ist.minute
 
-    # Quietly skip outside 09:30 - 14:50 IST on weekdays unless force_report is True
     if not force_report:
         if now_ist.weekday() >= 5 or cur_mins < (9 * 60 + 30) or cur_mins > (14 * 60 + 50):
             print(f"[{now_ist.strftime('%H:%M:%S IST')}] Outside active alert window. Exiting cleanly.")
@@ -1347,7 +1364,7 @@ def main() -> None:
 
     for idx, cfg in enumerate(INDICES):
         if idx > 0:
-            time.sleep(0.5)
+            time.sleep(2.5)
         df = fetch_5m_candles(smart_api, cfg["exchange"], cfg["token"], now_ist)
         states[cfg["name"]] = evaluate_ppa(df, cfg)
 
@@ -1371,7 +1388,7 @@ def main() -> None:
 
         if force_report:
             send_telegram(format_message(st, audit))
-            time.sleep(0.3)
+            time.sleep(0.5)
             continue
 
         if not is_fresh:
@@ -1390,7 +1407,7 @@ def main() -> None:
             continue
 
         send_telegram(format_message(st, audit))
-        time.sleep(0.3)
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":
