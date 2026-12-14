@@ -1,25 +1,25 @@
 name: PPA v4.8.2 SmartAPI Scanner
 
 on:
+  schedule:
+    # 09:31 IST to 15:26 IST (Mon-Fri), offset 1 min past each 5m candle close
+    - cron: "1,6,11,16,21,26,31,36,41,46,51,56 4-9 * * 1-5"
   workflow_dispatch:
     inputs:
       force_report:
-        description: "Send live status snapshot to Telegram immediately (for testing)"
+        description: "Force Telegram status report now (true/false)"
         required: false
         default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
+        type: string
 
 concurrency:
-  group: ppa-v48-scanner
+  group: ppa-smartapi-scanner
   cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -29,12 +29,13 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install smartapi-python pyotp pandas numpy requests yfinance logzero websocket-client
 
-      - name: Run PPA v4.8.2 Scanner
+      - name: Run PPA v4.8.3 Scanner
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
@@ -42,7 +43,5 @@ jobs:
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          FORCE_REPORT: ${{ inputs.force_report || 'false' }}
-          ALERT_DIR: "false"
-          ALERT_TIGHT_RR: "true"
+          FORCE_REPORT: ${{ github.event.inputs.force_report || 'false' }}
         run: python ppa_scanner.py
